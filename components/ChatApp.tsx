@@ -183,6 +183,7 @@ export default function ChatApp() {
   useEffect(() => {
     if (!supabase) return;
 
+    const client = supabase;
     let cancelled = false;
 
     async function boot() {
@@ -192,11 +193,11 @@ export default function ChatApp() {
 
         const {
           data: { session: existingSession },
-        } = await supabase.auth.getSession();
+        } = await client.auth.getSession();
 
         const session =
           existingSession ||
-          (await supabase.auth.signInAnonymously()).data.session;
+          (await client.auth.signInAnonymously()).data.session;
 
         if (!session?.access_token || !session.user?.id) {
           throw new Error("匿名ログインに失敗しました。SupabaseでAnonymous Sign-Insを有効にしてください。");
@@ -216,7 +217,7 @@ export default function ChatApp() {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
+    } = client.auth.onAuthStateChange((_event, session) => {
       if (session?.access_token) {
         setAccessToken(session.access_token);
         setCurrentUserId(session.user.id);
@@ -232,9 +233,11 @@ export default function ChatApp() {
   useEffect(() => {
     if (!ready || !supabase) return;
 
+    const client = supabase;
+
     refreshAll();
 
-    const channel = supabase
+    const channel = client
       .channel("emoodition-public-changes")
       .on("postgres_changes", { event: "*", schema: "public", table: "rooms" }, () => {
         loadRooms().catch(() => setNotice("ルーム更新の取得に失敗しました。"));
@@ -245,16 +248,18 @@ export default function ChatApp() {
       .subscribe();
 
     return () => {
-      supabase.removeChannel(channel);
+      client.removeChannel(channel);
     };
   }, [loadRooms, loadSessions, ready, refreshAll, supabase]);
 
   useEffect(() => {
     if (!ready || !supabase || !activeRoomId) return;
 
+    const client = supabase;
+
     loadMessages(activeRoomId).catch(() => setNotice("メッセージ取得に失敗しました。"));
 
-    const channel = supabase
+    const channel = client
       .channel(`emoodition-messages-${activeRoomId}`)
       .on(
         "postgres_changes",
@@ -271,7 +276,7 @@ export default function ChatApp() {
       .subscribe();
 
     return () => {
-      supabase.removeChannel(channel);
+      client.removeChannel(channel);
     };
   }, [activeRoomId, loadMessages, ready, supabase]);
 
