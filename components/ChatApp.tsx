@@ -8,10 +8,10 @@ import {
   validateMessage,
   validateRoomName,
 } from "@/lib/moderation";
-import type { ChatMessage, ChatRoom, RoomSession } from "@/lib/types";
+import type { ChatMessage, ChatRoom } from "@/lib/types";
 
-const HEARTBEAT_MS = 20_000;
-const PRESENCE_WINDOW_MS = 45_000;
+const MANUAL_REFRESH_COOLDOWN_MS = 10_000;
+const AUTO_REFRESH_MS = 60_000;
 
 function timeLabel(timestamp: string) {
   return new Intl.DateTimeFormat("ja-JP", {
@@ -20,13 +20,22 @@ function timeLabel(timestamp: string) {
   }).format(new Date(timestamp));
 }
 
+function dateTimeLabel(timestamp: string) {
+  return new Intl.DateTimeFormat("ja-JP", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(timestamp));
+}
+
 function defaultNickname() {
   if (typeof window === "undefined") return "Guest";
-  const stored = localStorage.getItem("emoodition-nickname-v2");
+  const stored = localStorage.getItem("emoodition-nickname-v3");
   if (stored) return stored;
 
   const randomName = `Guest${Math.floor(1000 + Math.random() * 9000)}`;
-  localStorage.setItem("emoodition-nickname-v2", randomName);
+  localStorage.setItem("emoodition-nickname-v3", randomName);
 
   return randomName;
 }
@@ -57,15 +66,18 @@ export default function ChatApp() {
   const [currentUserId, setCurrentUserId] = useState("");
   const [rooms, setRooms] = useState<ChatRoom[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [sessions, setSessions] = useState<RoomSession[]>([]);
   const [activeRoomId, setActiveRoomId] = useState("");
   const [nickname, setNickname] = useState("Guest");
   const [messageText, setMessageText] = useState("");
   const [roomName, setRoomName] = useState("");
+  const [passphraseQuestion, setPassphraseQuestion] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [makePrivate, setMakePrivate] = useState(false);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [lastRefreshAt, setLastRefreshAt] = useState<number>(0);
+  const [lastRefreshLabel, setLastRefreshLabel] = useState("");
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(true);
   const joinedRoomRef = useRef<Record<string, boolean>>({});
 
   const supabase = useMemo(() => {
@@ -78,93 +90,91 @@ export default function ChatApp() {
   }, []);
 
   const activeRoom = rooms.find((room) => room.id === activeRoomId) || rooms[0];
-  const onlineCounts = useMemo(() => {
-    const now = Date.now();
-    const counts: Record<string, number> = {};
+  const activeRoomIsMine = Boolean(activeRoom?.created_by && activeRoom.created_by === currentUserId);
+  const canManualRefresh = Date.now() - lastRefreshAt >= MANUAL_REFRESH_COOLDOWN_MS;
 
-    sessions.forEach((session) => {
-      const lastSeen = new Date(session.last_seen_at).getTime();
-      if (now - lastSeen > PRESENCE_WINDOW_MS) return;
-      counts[session.room_id] = (counts[session.room_id] || 0) + 1;
-    });
+  const activeRoomStatus = useMemo(() => {
+    if (!activeRoom || activeRoom.kind === "default") {
+      return "既存ルームは常設です。";
+    }
 
-    return counts;
-  }, [sessions]);
+    const createdAt = new Date(activeRoom.created_at).getTime();
+    const lastActiveAt = new Date(activeRoom.last_active_at).getTime();
 
-  const activePresenceCount = activeRoom ? onlineCounts[activeRoom.id] || 0 : 0;
+    const expiresAt = createdAt + 24 * 60 * 60 * 1000;
+    const idleDeletesAt = lastActiveAt + 3 * 60 * 60 * 1000;
+
+    return `作成ルームは24時間で削除。最終アクセスから3時間更新がない場合も削除。期限 ${dateTimeLabel(new Date(Math.min(expiresAt, idleDeletesAt)).toISOString())}`;
+  }, [activeRoom]);
 
   const loadRooms = useCallback(async () => {
-    if (!supabase) return;
+    if (!accessToken) return;
 
-    const { data, error } = await supabase
-      .from("rooms")
-      .select("id,name,kind,created_at,last_active_at")
-      .order("created_at", { ascending: true });
+    const data = await apiFetch<{ rooms: ChatRoom[] }>("/api/rooms", accessToken);
+    setRooms(data.rooms);
 
-    if (error) throw error;
-
-    const nextRooms = (data || []) as ChatRoom[];
-    setRooms(nextRooms);
-
-    if (!activeRoomId && nextRooms.length > 0) {
-      const general = nextRooms.find((room) => room.name === "General") || nextRooms[0];
+    if (!activeRoomId && data.rooms.length > 0) {
+      const general = data.rooms.find((room) => room.name === "General") || data.rooms[0];
       setActiveRoomId(general.id);
     }
 
-    if (activeRoomId && !nextRooms.some((room) => room.id === activeRoomId)) {
-      const general = nextRooms.find((room) => room.name === "General") || nextRooms[0];
+    if (activeRoomId && !data.rooms.some((room) => room.id === activeRoomId)) {
+      const general = data.rooms.find((room) => room.name === "General") || data.rooms[0];
       setActiveRoomId(general?.id || "");
-      setNotice("現在のルームが削除されたため、Generalに戻りました。");
+      setMessages([]);
+      setNotice("現在のルームは期限切れまたは削除済みのため、Generalに戻りました。");
     }
-  }, [activeRoomId, supabase]);
+  }, [accessToken, activeRoomId]);
 
   const loadMessages = useCallback(
-    async (roomId: string) => {
-      if (!supabase || !roomId) return;
+    async (roomId: string, options?: { force?: boolean; quiet?: boolean }) => {
+      if (!accessToken || !roomId) return;
 
-      const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const nowMs = Date.now();
 
-      const { data, error } = await supabase
-        .from("messages")
-        .select("id,room_id,user_id,nickname,body,created_at")
-        .eq("room_id", roomId)
-        .gte("created_at", since)
-        .order("created_at", { ascending: true });
+      if (!options?.force && nowMs - lastRefreshAt < MANUAL_REFRESH_COOLDOWN_MS) {
+        const remain = Math.ceil((MANUAL_REFRESH_COOLDOWN_MS - (nowMs - lastRefreshAt)) / 1000);
+        if (!options?.quiet) setNotice(`更新はあと${remain}秒待ってください。`);
+        return;
+      }
 
-      if (error) throw error;
-      setMessages((data || []) as ChatMessage[]);
+      const params = new URLSearchParams({
+        roomId,
+        nickname,
+      });
+
+      const data = await apiFetch<{ messages: ChatMessage[]; refreshedAt: string }>(
+        `/api/messages?${params.toString()}`,
+        accessToken
+      );
+
+      setMessages(data.messages);
+      setLastRefreshAt(Date.now());
+      setLastRefreshLabel(timeLabel(data.refreshedAt));
+      if (!options?.quiet) setNotice("最新の内容を取得しました。");
     },
-    [supabase]
+    [accessToken, lastRefreshAt, nickname]
   );
 
-  const loadSessions = useCallback(async () => {
-    if (!supabase) return;
+  const refreshCurrentRoom = useCallback(
+    async (options?: { force?: boolean; quiet?: boolean }) => {
+      if (!activeRoom) return;
 
-    const since = new Date(Date.now() - PRESENCE_WINDOW_MS).toISOString();
-
-    const { data, error } = await supabase
-      .from("room_sessions")
-      .select("room_id,user_id,nickname,last_seen_at")
-      .gte("last_seen_at", since);
-
-    if (error) throw error;
-    setSessions((data || []) as RoomSession[]);
-  }, [supabase]);
-
-  const refreshAll = useCallback(async () => {
-    try {
-      await Promise.all([loadRooms(), loadSessions()]);
-      if (activeRoomId) await loadMessages(activeRoomId);
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : "データ取得に失敗しました。");
-    }
-  }, [activeRoomId, loadMessages, loadRooms, loadSessions]);
+      try {
+        await loadMessages(activeRoom.id, options);
+        await loadRooms();
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : "更新に失敗しました。");
+      }
+    },
+    [activeRoom, loadMessages, loadRooms]
+  );
 
   const joinRoom = useCallback(
     async (room: ChatRoom, passphraseInput?: string) => {
       if (!accessToken) return;
 
-      await apiFetch<{ room: ChatRoom }>(`/api/rooms/${room.id}/join`, accessToken, {
+      const { room: joinedRoom } = await apiFetch<{ room: ChatRoom }>(`/api/rooms/${room.id}/join`, accessToken, {
         method: "POST",
         body: JSON.stringify({
           passphrase: passphraseInput || "",
@@ -174,10 +184,11 @@ export default function ChatApp() {
 
       joinedRoomRef.current[room.id] = true;
       setActiveRoomId(room.id);
-      await loadSessions();
-      await loadMessages(room.id);
+      setRooms((current) => current.map((item) => (item.id === joinedRoom.id ? joinedRoom : item)));
+      setLastRefreshAt(0);
+      await loadMessages(room.id, { force: true, quiet: true });
     },
-    [accessToken, loadMessages, loadSessions, nickname]
+    [accessToken, loadMessages, nickname]
   );
 
   useEffect(() => {
@@ -231,85 +242,12 @@ export default function ChatApp() {
   }, [supabase]);
 
   useEffect(() => {
-    if (!ready || !supabase) return;
+    if (!ready || !accessToken) return;
 
-    const client = supabase;
-
-    refreshAll();
-
-    const channel = client
-      .channel("emoodition-public-changes")
-      .on("postgres_changes", { event: "*", schema: "public", table: "rooms" }, () => {
-        loadRooms().catch(() => setNotice("ルーム更新の取得に失敗しました。"));
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "room_sessions" }, () => {
-        loadSessions().catch(() => setNotice("入室状況の取得に失敗しました。"));
-      })
-      .subscribe();
-
-    return () => {
-      client.removeChannel(channel);
-    };
-  }, [loadRooms, loadSessions, ready, refreshAll, supabase]);
-
-  useEffect(() => {
-    if (!ready || !supabase || !activeRoomId) return;
-
-    const client = supabase;
-
-    loadMessages(activeRoomId).catch(() => setNotice("メッセージ取得に失敗しました。"));
-
-    const channel = client
-      .channel(`emoodition-messages-${activeRoomId}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "messages",
-          filter: `room_id=eq.${activeRoomId}`,
-        },
-        () => {
-          loadMessages(activeRoomId).catch(() => setNotice("メッセージ更新の取得に失敗しました。"));
-        }
-      )
-      .subscribe();
-
-    return () => {
-      client.removeChannel(channel);
-    };
-  }, [activeRoomId, loadMessages, ready, supabase]);
-
-  useEffect(() => {
-    if (!ready || !accessToken || !activeRoom || !nickname) return;
-
-    let cancelled = false;
-
-    const heartbeat = async () => {
-      if (cancelled) return;
-
-      try {
-        await apiFetch("/api/heartbeat", accessToken, {
-          method: "POST",
-          body: JSON.stringify({
-            roomId: activeRoom.id,
-            nickname,
-          }),
-        });
-        await loadSessions();
-      } catch {
-        // Heartbeatは瞬間的な失敗があり得るため、画面には騒がしく出さない。
-      }
-    };
-
-    heartbeat();
-    const timer = window.setInterval(heartbeat, HEARTBEAT_MS);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [accessToken, activeRoom, loadSessions, nickname, ready]);
+    loadRooms().catch((error) => {
+      setNotice(error instanceof Error ? error.message : "ルーム取得に失敗しました。");
+    });
+  }, [accessToken, loadRooms, ready]);
 
   useEffect(() => {
     if (!ready || !accessToken || rooms.length === 0 || !activeRoom) return;
@@ -317,26 +255,38 @@ export default function ChatApp() {
 
     if (activeRoom.kind !== "private") {
       joinRoom(activeRoom).catch(() => {
-        // 初期入室に失敗しても、送信時に再試行される。
+        // 初期入室に失敗しても、手動更新・送信時に再試行される。
       });
     }
   }, [accessToken, activeRoom, joinRoom, ready, rooms.length]);
 
+  useEffect(() => {
+    if (!autoRefreshEnabled || !ready || !activeRoom) return;
+
+    const timer = window.setInterval(() => {
+      refreshCurrentRoom({ force: true, quiet: true });
+    }, AUTO_REFRESH_MS);
+
+    return () => window.clearInterval(timer);
+  }, [activeRoom, autoRefreshEnabled, ready, refreshCurrentRoom]);
+
   function updateNickname(value: string) {
     const cleanName = cleanNickname(value);
     setNickname(cleanName);
-    localStorage.setItem("emoodition-nickname-v2", cleanName);
+    localStorage.setItem("emoodition-nickname-v3", cleanName);
   }
 
   async function handleRoomClick(room: ChatRoom) {
     setNotice("");
 
-    if (room.kind === "private") {
-      const phrase = window.prompt("この部屋の合言葉を入力してください。") || "";
+    if (room.kind === "private" && !joinedRoomRef.current[room.id]) {
+      const question = room.passphrase_question ? `質問: ${room.passphrase_question}\n\n合言葉を入力してください。` : "合言葉を入力してください。";
+      const phrase = window.prompt(question) || "";
 
       try {
         setBusy(true);
         await joinRoom(room, phrase);
+        await loadRooms();
       } catch (error) {
         setNotice(error instanceof Error ? error.message : "入室に失敗しました。");
       } finally {
@@ -349,6 +299,7 @@ export default function ChatApp() {
     try {
       setBusy(true);
       await joinRoom(room);
+      await loadRooms();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "入室に失敗しました。");
     } finally {
@@ -363,6 +314,7 @@ export default function ChatApp() {
     if (!accessToken) return;
 
     const name = roomName.trim();
+    const question = passphraseQuestion.trim();
     const phrase = passphrase.trim();
 
     const roomNameError = validateRoomName(name);
@@ -371,8 +323,13 @@ export default function ChatApp() {
       return;
     }
 
+    if (makePrivate && !question) {
+      setNotice("合言葉つき部屋にする場合は質問を入力してください。");
+      return;
+    }
+
     if (makePrivate && !phrase) {
-      setNotice("2人部屋にする場合は合言葉を入力してください。");
+      setNotice("合言葉つき部屋にする場合は合言葉を入力してください。");
       return;
     }
 
@@ -384,6 +341,7 @@ export default function ChatApp() {
         body: JSON.stringify({
           name,
           private: makePrivate,
+          passphraseQuestion: question,
           passphrase: phrase,
           nickname,
         }),
@@ -391,11 +349,14 @@ export default function ChatApp() {
 
       joinedRoomRef.current[room.id] = true;
       setRoomName("");
+      setPassphraseQuestion("");
       setPassphrase("");
       setMakePrivate(false);
       await loadRooms();
-      await loadSessions();
       setActiveRoomId(room.id);
+      setLastRefreshAt(0);
+      await loadMessages(room.id, { force: true, quiet: true });
+      setNotice("ルームを作成しました。");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "ルーム作成に失敗しました。");
     } finally {
@@ -420,7 +381,7 @@ export default function ChatApp() {
     try {
       setBusy(true);
 
-      await apiFetch("/api/messages", accessToken, {
+      const data = await apiFetch<{ messages?: ChatMessage[]; refreshedAt?: string }>("/api/messages", accessToken, {
         method: "POST",
         body: JSON.stringify({
           roomId: activeRoom.id,
@@ -430,9 +391,40 @@ export default function ChatApp() {
       });
 
       setMessageText("");
-      await loadMessages(activeRoom.id);
+
+      if (data.messages) {
+        setMessages(data.messages);
+        setLastRefreshAt(Date.now());
+        setLastRefreshLabel(data.refreshedAt ? timeLabel(data.refreshedAt) : timeLabel(new Date().toISOString()));
+      } else {
+        await loadMessages(activeRoom.id, { force: true, quiet: true });
+      }
+
+      await loadRooms();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "送信に失敗しました。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteCurrentRoom() {
+    if (!activeRoom || activeRoom.kind === "default" || !accessToken) return;
+
+    const ok = window.confirm(`「${activeRoom.name}」を削除しますか？`);
+    if (!ok) return;
+
+    try {
+      setBusy(true);
+      await apiFetch(`/api/rooms/${activeRoom.id}`, accessToken, {
+        method: "DELETE",
+      });
+      await loadRooms();
+      setActiveRoomId("");
+      setMessages([]);
+      setNotice("ルームを削除しました。");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "削除に失敗しました。");
     } finally {
       setBusy(false);
     }
@@ -470,7 +462,7 @@ export default function ChatApp() {
         <header className="flex flex-col gap-4 rounded-[2rem] border border-white/10 bg-white/10 p-5 shadow-2xl backdrop-blur-xl md:flex-row md:items-center md:justify-between">
           <div>
             <div className="inline-flex rounded-full bg-white/10 px-3 py-1 text-xs font-semibold tracking-[0.3em] text-white/70">
-              SUPABASE REALTIME MINI CHAT
+              MANUAL REFRESH MINI CHAT
             </div>
             <h1 className="mt-3 text-4xl font-black tracking-tight sm:text-5xl">
               e
@@ -479,7 +471,7 @@ export default function ChatApp() {
               </span>
             </h1>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-white/70">
-              登録不要の匿名リアルタイムチャット。URL・ID交換・成人向けキーワードはAPI側でもブロックします。
+              リアルタイム購読なし。部屋選択時と更新ボタンで最新内容を取得します。手動更新は10秒に1回までです。
             </p>
           </div>
 
@@ -506,7 +498,6 @@ export default function ChatApp() {
 
             <div className="space-y-2">
               {rooms.map((room) => {
-                const count = onlineCounts[room.id] || 0;
                 const isActive = room.id === activeRoom?.id;
 
                 return (
@@ -525,8 +516,8 @@ export default function ChatApp() {
                         <div className="font-bold">{room.name}</div>
                         <div className="mt-1 text-xs text-white/50">
                           {room.kind === "default" && "既存ルーム"}
-                          {room.kind === "custom" && "作成ルーム / 空になると削除"}
-                          {room.kind === "private" && "合言葉つき2人部屋"}
+                          {room.kind === "custom" && "作成ルーム / 24時間 or 3時間無アクセスで削除"}
+                          {room.kind === "private" && `合言葉つき / ${room.passphrase_question || "質問あり"}`}
                         </div>
                       </div>
                       <div className="flex flex-col items-end gap-1">
@@ -541,7 +532,11 @@ export default function ChatApp() {
                         >
                           {room.kind === "private" ? "LOCK" : room.kind === "custom" ? "NEW" : "OPEN"}
                         </span>
-                        <span className="text-[11px] text-white/50">{count} online</span>
+                        {room.kind !== "default" && (
+                          <span className="text-[10px] text-white/45">
+                            最終 {dateTimeLabel(room.last_active_at)}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </button>
@@ -566,17 +561,26 @@ export default function ChatApp() {
                   onChange={(event) => setMakePrivate(event.target.checked)}
                   className="h-4 w-4 accent-[#fd1d1d]"
                 />
-                合言葉つき2人部屋にする
+                質問＋合言葉つき部屋にする
               </label>
 
               {makePrivate && (
-                <input
-                  value={passphrase}
-                  onChange={(event) => setPassphrase(event.target.value)}
-                  className="mt-3 w-full rounded-2xl border border-white/10 bg-white/10 px-4 py-3 text-sm outline-none transition placeholder:text-white/35 focus:border-white/30"
-                  maxLength={24}
-                  placeholder="合言葉"
-                />
+                <div className="space-y-3">
+                  <input
+                    value={passphraseQuestion}
+                    onChange={(event) => setPassphraseQuestion(event.target.value)}
+                    className="mt-3 w-full rounded-2xl border border-white/10 bg-white/10 px-4 py-3 text-sm outline-none transition placeholder:text-white/35 focus:border-white/30"
+                    maxLength={40}
+                    placeholder="質問 例: 好きな色は？"
+                  />
+                  <input
+                    value={passphrase}
+                    onChange={(event) => setPassphrase(event.target.value)}
+                    className="w-full rounded-2xl border border-white/10 bg-white/10 px-4 py-3 text-sm outline-none transition placeholder:text-white/35 focus:border-white/30"
+                    maxLength={40}
+                    placeholder="合言葉"
+                  />
+                </div>
               )}
 
               <button
@@ -595,23 +599,43 @@ export default function ChatApp() {
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-2xl font-black">{activeRoom.name}</h2>
                     <span className="rounded-full bg-white/10 px-3 py-1 text-xs text-white/60">
-                      {activeRoom.kind === "private"
-                        ? `2人部屋 / ${activePresenceCount}/2`
-                        : `${activePresenceCount} online`}
+                      {activeRoom.kind === "private" ? "質問＋合言葉つき" : activeRoom.kind === "custom" ? "作成ルーム" : "常設"}
                     </span>
                   </div>
                   <p className="mt-1 text-xs text-white/50">
-                    メッセージは24時間で削除。画像交換はできません。匿名ID: {currentUserId.slice(0, 8)}
+                    {activeRoomStatus} {lastRefreshLabel && `最終取得 ${lastRefreshLabel}`}
                   </p>
                 </div>
 
-                <button
-                  onClick={() => refreshAll()}
-                  disabled={busy}
-                  className="rounded-2xl border border-white/10 bg-black/20 px-4 py-2 text-sm font-bold text-white/75 transition hover:bg-white/10"
-                >
-                  更新
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <label className="flex items-center gap-2 rounded-2xl border border-white/10 bg-black/20 px-3 py-2 text-xs text-white/70">
+                    <input
+                      type="checkbox"
+                      checked={autoRefreshEnabled}
+                      onChange={(event) => setAutoRefreshEnabled(event.target.checked)}
+                      className="h-4 w-4 accent-[#fd1d1d]"
+                    />
+                    1分自動更新
+                  </label>
+
+                  {activeRoom.kind !== "default" && activeRoomIsMine && (
+                    <button
+                      onClick={deleteCurrentRoom}
+                      disabled={busy}
+                      className="rounded-2xl border border-[#fd1d1d]/30 bg-[#fd1d1d]/15 px-4 py-2 text-sm font-bold text-white/80 transition hover:bg-[#fd1d1d]/25"
+                    >
+                      削除
+                    </button>
+                  )}
+
+                  <button
+                    onClick={() => refreshCurrentRoom({ force: false })}
+                    disabled={busy || !canManualRefresh}
+                    className="rounded-2xl border border-white/10 bg-black/20 px-4 py-2 text-sm font-bold text-white/75 transition hover:bg-white/10"
+                  >
+                    {canManualRefresh ? "更新" : "10秒待機"}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -621,7 +645,7 @@ export default function ChatApp() {
                   <div className="max-w-sm rounded-3xl border border-white/10 bg-black/20 p-6 text-center">
                     <div className="text-4xl">💬</div>
                     <p className="mt-3 font-bold">まだメッセージがありません</p>
-                    <p className="mt-1 text-sm text-white/55">50文字以内で、軽く話しかけてみてください。</p>
+                    <p className="mt-1 text-sm text-white/55">部屋選択時または更新ボタンで最新内容を取得します。</p>
                   </div>
                 </div>
               )}
@@ -679,7 +703,7 @@ export default function ChatApp() {
               </form>
 
               <p className="mt-3 text-xs leading-5 text-white/45">
-                この版はSupabase Realtime対応です。作成ルームは入室者がいなくなるとCronで削除されます。
+                Realtimeは使っていません。送信時・部屋選択時・更新時のみ取得します。画像投稿なし、URL/ID/成人向けキーワードはAPI側でブロックします。
               </p>
             </div>
           </section>

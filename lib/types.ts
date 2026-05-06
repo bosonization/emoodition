@@ -4,6 +4,8 @@ export type ChatRoom = {
   id: string;
   name: string;
   kind: RoomKind;
+  passphrase_question: string | null;
+  created_by: string | null;
   created_at: string;
   last_active_at: string;
 };
@@ -15,11 +17,4 @@ export type ChatMessage = {
   nickname: string;
   body: string;
   created_at: string;
-};
-
-export type RoomSession = {
-  room_id: string;
-  user_id: string;
-  nickname: string;
-  last_seen_at: string;
 };

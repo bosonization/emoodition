@@ -5,14 +5,51 @@ import { cleanNickname, validateMessage } from "@/lib/moderation";
 export const runtime = "nodejs";
 
 export async function GET(request: Request) {
+  const { user, error: authError } = await requireUser(request);
+  if (!user) return NextResponse.json({ error: authError }, { status: 401 });
+
   const url = new URL(request.url);
   const roomId = url.searchParams.get("roomId");
+  const nickname = cleanNickname(url.searchParams.get("nickname") || "Guest");
 
   if (!roomId) {
     return NextResponse.json({ error: "roomId is required." }, { status: 400 });
   }
 
   const supabase = createAdminClient();
+
+  const { data: room, error: roomError } = await supabase
+    .from("rooms")
+    .select("id,kind,created_at,last_active_at")
+    .eq("id", roomId)
+    .single();
+
+  if (roomError || !room) {
+    return NextResponse.json({ error: "ルームが見つかりません。" }, { status: 404 });
+  }
+
+  if (room.kind !== "default") {
+    const createdAt = new Date(room.created_at).getTime();
+    const lastActiveAt = new Date(room.last_active_at).getTime();
+    const nowMs = Date.now();
+
+    if (nowMs - createdAt > 24 * 60 * 60 * 1000 || nowMs - lastActiveAt > 3 * 60 * 60 * 1000) {
+      await supabase.from("rooms").delete().eq("id", roomId);
+      return NextResponse.json({ error: "このルームは期限切れのため削除されました。" }, { status: 410 });
+    }
+  }
+
+  const now = new Date().toISOString();
+
+  await supabase.from("room_accesses").upsert({
+    room_id: roomId,
+    user_id: user.id,
+    nickname,
+    last_accessed_at: now,
+  });
+
+  await supabase.from("rooms").update({ last_active_at: now }).eq("id", roomId);
+
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
   const { data, error } = await supabase
@@ -26,7 +63,7 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  return NextResponse.json({ messages: data ?? [] });
+  return NextResponse.json({ messages: data ?? [], refreshedAt: now });
 }
 
 export async function POST(request: Request) {
@@ -49,7 +86,7 @@ export async function POST(request: Request) {
 
   const { data: room, error: roomError } = await supabase
     .from("rooms")
-    .select("id,kind")
+    .select("id,kind,created_at,last_active_at")
     .eq("id", roomId)
     .single();
 
@@ -57,30 +94,25 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "ルームが見つかりません。" }, { status: 404 });
   }
 
-  const since = new Date(Date.now() - 45_000).toISOString();
+  if (room.kind !== "default") {
+    const createdAt = new Date(room.created_at).getTime();
+    const lastActiveAt = new Date(room.last_active_at).getTime();
+    const nowMs = Date.now();
 
-  const { data: session } = await supabase
-    .from("room_sessions")
-    .select("room_id,user_id")
-    .eq("room_id", roomId)
-    .eq("user_id", user.id)
-    .gte("last_seen_at", since)
-    .maybeSingle();
-
-  if (room.kind === "private" && !session) {
-    return NextResponse.json({ error: "合言葉ルームに入室し直してください。" }, { status: 403 });
+    if (nowMs - createdAt > 24 * 60 * 60 * 1000 || nowMs - lastActiveAt > 3 * 60 * 60 * 1000) {
+      await supabase.from("rooms").delete().eq("id", roomId);
+      return NextResponse.json({ error: "このルームは期限切れのため削除されました。" }, { status: 410 });
+    }
   }
 
   const now = new Date().toISOString();
 
-  if (!session) {
-    await supabase.from("room_sessions").upsert({
-      room_id: roomId,
-      user_id: user.id,
-      nickname,
-      last_seen_at: now,
-    });
-  }
+  await supabase.from("room_accesses").upsert({
+    room_id: roomId,
+    user_id: user.id,
+    nickname,
+    last_accessed_at: now,
+  });
 
   const { data: message, error: messageError } = await supabase
     .from("messages")
@@ -100,5 +132,14 @@ export async function POST(request: Request) {
 
   await supabase.from("rooms").update({ last_active_at: now }).eq("id", roomId);
 
-  return NextResponse.json({ message }, { status: 201 });
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+  const { data: messages } = await supabase
+    .from("messages")
+    .select("id,room_id,user_id,nickname,body,created_at")
+    .eq("room_id", roomId)
+    .gte("created_at", since)
+    .order("created_at", { ascending: true });
+
+  return NextResponse.json({ message, messages: messages ?? [], refreshedAt: now }, { status: 201 });
 }
