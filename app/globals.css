@@ -26,6 +26,11 @@ input {
   font: inherit;
 }
 
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 ::selection {
   background: rgba(253, 29, 29, 0.45);
   color: white;

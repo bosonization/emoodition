@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "eMoodition",
-  description: "Registration-free mini chat mock app",
+  description: "Registration-free realtime mini chat powered by Supabase",
 };
 
 export default function RootLayout({

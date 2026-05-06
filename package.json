@@ -1,6 +1,6 @@
 {
   "name": "emoodition",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.49.4",
     "next": "latest",
     "react": "latest",
     "react-dom": "latest"
