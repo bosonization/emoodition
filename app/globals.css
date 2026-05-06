@@ -1,0 +1,45 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-height: 100%;
+  background: #100014;
+}
+
+body {
+  min-height: 100%;
+  margin: 0;
+  background: #100014;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+::selection {
+  background: rgba(253, 29, 29, 0.45);
+  color: white;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, #833ab4, #fd1d1d, #fcb045);
+  border-radius: 999px;
+}
